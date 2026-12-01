@@ -266,7 +266,24 @@ enum DisplayHardware {
         let nativeHeight: Int
     }
 
+    /// EDIDs of external monitors as the port transport reports them (Apple Silicon); empty elsewhere.
+    private static func portEDIDs() -> [EDIDInfo] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPortTransportStateDisplayPort"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var result: [EDIDInfo] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            if let data = IORegistryEntryCreateCFProperty(service, "EDID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Data,
+               let edid = EDIDInfo([UInt8](data)) {
+                result.append(edid)
+            }
+        }
+        return result
+    }
+
     private static func physicalLinks() -> [Link] {
+        let edids = portEDIDs()
         // This IOKit class/properties are OS-specific. Unknown values remain unknown;
         // CGDisplayMode.pixelWidth is never substituted for a physical signal.
         var iterator: io_iterator_t = 0
@@ -290,12 +307,14 @@ enum DisplayHardware {
             let timing = timings.first { ($0["ID"] as? NSNumber) == timingID }
             let hz = ((timing?["VerticalAttributes"] as? [String: Any])?["PreciseSyncRate"] as? NSNumber).map { $0.doubleValue / 65536 }
             let preferred = timings.filter { ($0["IsPreferred"] as? Bool) == true }
-            let native = preferred.compactMap { t -> (Int, Int)? in
+            let preferredNative = preferred.compactMap { t -> (Int, Int)? in
                 guard let h = (t["HorizontalAttributes"] as? [String: Any])?["Active"] as? Int,
                       let v = (t["VerticalAttributes"] as? [String: Any])?["Active"] as? Int else { return nil }
                 return (h, v)
             }.max { $0.0 * $0.1 < $1.0 * $1.1 }
-            result.append(Link(identity: .init(vendor: vendor.uint32Value, product: model.uint32Value, serial: serial),
+            let identity = DisplayIdentity(vendor: vendor.uint32Value, product: model.uint32Value, serial: serial)
+            let native = edids.first { $0.identity == identity }?.panelOverride.map { ($0.width, $0.height) } ?? preferredNative
+            result.append(Link(identity: identity,
                                name: product["ProductName"] as? String,
                                signal: .init(width: width.intValue, height: height.intValue, refreshRate: hz),
                                nativeWidth: native?.0 ?? 0, nativeHeight: native?.1 ?? 0))
